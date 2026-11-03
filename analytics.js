@@ -11,7 +11,7 @@
  * It also refuses to count anywhere but the live host, so the local dev server
  * on :8080 and any file:// copy stay out of the real numbers. */
 (function () {
-  const SITE_CODE = "";                 // <-- your goatcounter code goes here
+  const SITE_CODE = "sunward";          // dashboard: https://sunward.goatcounter.com
   const LIVE_HOST = "austinhendersoneconomist.github.io";
 
   if (!SITE_CODE || location.hostname !== LIVE_HOST) return;
