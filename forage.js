@@ -1,93 +1,77 @@
-/* Sunward seasonal foraging calendar.
+/* Sunward foraging layer (data from tools/export_forage.py).
  *
- * A STATIC "what is commonly in season around here this month" list: the
- * plants below are widespread in the habitats named, but nothing here claims
- * that any one walk has them. Months are 1-12; "north" covers the North
- * Island plus Nelson/Marlborough, "south" the rest of the South Island, where
- * fruit runs a few weeks later. southLimit (latitude) trims plants that do
- * not grow far south. Deliberately left out: anything in the carrot family
- * (deadly hemlock lookalikes), fungi, shellfish (biotoxin closures), karaka.
+ * Two tiers, never blended:
+ *   REPORTED — openly licensed, research-grade iNaturalist sightings on or
+ *              within ~50-100 m of the track line. Evidence the plant grew
+ *              there when photographed, quoted with counts, dates and links.
+ *   MODEL    — for plants not yet reported on a track: the local share of
+ *              sightings within 2 km times a habitat lift, calibrated on a
+ *              time holdout into "x% of similar tracks later had it reported".
+ * Seasons come from iNat "fruits"/"flowers" annotations per month and zone
+ * (north = North Island + Nelson/Marlborough), else a fixed calendar.
+ * Poisonous plants are never suggested and always flagged when reported.
  *
- * habitats: "open" (track edges, scrub, paddock margins), "bush", "water"
- * (stream and lake edges), "coast". */
+ * Loaded lazily: data/forage/index.json once, then one small file per
+ * 1-degree cell, only when a walk is opened or the picker asks. */
 
 "use strict";
 
 const Forage = (() => {
-  const ALL = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+  const BASE = "data/forage/";
+  let indexPromise = null;
+  const cellPromises = new Map();
 
-  const ITEMS = [
-    { name: "Elderflower", emoji: "🌼", habitats: ["open", "water"],
-      north: [10, 11, 12], south: [11, 12, 1],
-      tip: "Flat creamy flower heads on a woody shrub. Hemlock has similar umbrella flowers on a soft, purple-blotched stem, and it is deadly." },
-    { name: "Elderberries", emoji: "🫐", habitats: ["open", "water"],
-      north: [2, 3, 4], south: [2, 3, 4],
-      tip: "Cook them first: raw berries, leaves and stems make you sick." },
-    { name: "Blackberries", emoji: "🫐", habitats: ["open"],
-      north: [12, 1, 2, 3], south: [1, 2, 3, 4],
-      tip: "Often sprayed along tracks and roads, so skip brown or dying canes." },
-    { name: "Watercress", emoji: "🌱", habitats: ["water"],
-      north: ALL, south: ALL,
-      tip: "Cook it. Streams that run through farmland can carry liver fluke." },
-    { name: "Pūhā (sow thistle)", emoji: "🌱", habitats: ["open"],
-      north: ALL, south: ALL,
-      tip: "Milky sap and soft-edged leaves. Young leaves are the least bitter." },
-    { name: "Kawakawa leaves", emoji: "🍃", habitats: ["bush"], southLimit: -44.0,
-      north: ALL, south: ALL,
-      tip: "Heart-shaped leaves, often hole-y. They make a peppery tea." },
-    { name: "Kawakawa fruit", emoji: "🟠", habitats: ["bush"], southLimit: -44.0,
-      north: [12, 1, 2, 3], south: [1, 2, 3],
-      tip: "Ripe when the upright spikes on female plants turn soft and orange." },
-    { name: "Horopito", emoji: "🌶", habitats: ["bush"],
-      north: ALL, south: ALL,
-      tip: "Red-blotched leaves with a hot, peppery bite. Use a little as a spice." },
-    { name: "Wineberry (makomako)", emoji: "🍇", habitats: ["bush", "open"],
-      north: [12, 1, 2], south: [1, 2, 3],
-      tip: "Small dark-red berries on a small tree with toothed, thin leaves." },
-    { name: "Kōnini (tree fuchsia berries)", emoji: "🍇", habitats: ["bush", "water"],
-      north: [12, 1, 2, 3], south: [12, 1, 2, 3],
-      tip: "Purple-black berries under a tree with peeling orange-brown bark." },
-    { name: "Supplejack shoots (kareao)", emoji: "🌿", habitats: ["bush"],
-      north: [9, 10, 11, 12], south: [10, 11, 12],
-      tip: "Use only the soft tips of new shoots, cooked like asparagus." },
-    { name: "Kānuka / mānuka tips", emoji: "🍵", habitats: ["open", "bush"],
-      north: ALL, south: ALL,
-      tip: "Steep a few fresh leaf tips for a mild tea." },
-    { name: "Nasturtium", emoji: "🌺", habitats: ["open", "coast"],
-      north: ALL, south: [10, 11, 12, 1, 2, 3, 4, 5],
-      tip: "Peppery round leaves and flowers. Common around coastal towns." },
-    { name: "Dandelion", emoji: "🌼", habitats: ["open"],
-      north: ALL, south: ALL,
-      tip: "Young leaves for salad, before the plant flowers hard." },
-    { name: "Onion weed (three-cornered garlic)", emoji: "🧄", habitats: ["open", "water"],
-      north: [6, 7, 8, 9, 10], south: [7, 8, 9, 10, 11],
-      tip: "Triangular stems and a strong garlic smell. No smell means don't eat it: daffodil-family bulbs are poisonous." },
-    { name: "Chickweed", emoji: "🌱", habitats: ["open"],
-      north: [5, 6, 7, 8, 9, 10], south: [5, 6, 7, 8, 9, 10],
-      tip: "Low, soft and sprawling, with a single line of hairs down the stem." },
-    { name: "Rose hips (sweet briar)", emoji: "🌹", habitats: ["open"],
-      north: [3, 4, 5], south: [3, 4, 5],
-      tip: "Scoop out the hairy seeds before using. Great for syrup." },
-    { name: "Feral plums", emoji: "🟣", habitats: ["open"],
-      north: [12, 1, 2], south: [1, 2, 3],
-      tip: "Roadside and riverbank trees. Pick from the tree, not the ground." },
-    { name: "Feral apples", emoji: "🍎", habitats: ["open"],
-      north: [2, 3, 4, 5], south: [2, 3, 4, 5],
-      tip: "Old wilding trees along tracks and riverbeds." },
-    { name: "NZ spinach (kōkihi)", emoji: "🥬", habitats: ["coast"], southLimit: -42.5,
-      north: [9, 10, 11, 12, 1, 2, 3, 4], south: [10, 11, 12, 1, 2, 3],
-      tip: "Fleshy, triangular leaves on sand and gravel shores. Blanch it to remove oxalates." },
-    { name: "Karengo (native nori)", emoji: "🌊", habitats: ["coast"],
-      north: [6, 7, 8, 9, 10], south: [6, 7, 8, 9, 10],
-      tip: "Thin, purplish seaweed on wave-washed rocks. Take it only from clean water, well away from stormwater outlets." },
-  ];
+  function loadIndex() {
+    if (!indexPromise) {
+      indexPromise = fetch(BASE + "index.json")
+        .then((r) => (r.ok ? r.json() : null))
+        .then((ix) => {
+          if (!ix) return null;
+          ix.byKey = new Map(ix.taxa.map((t) => [t.key, t]));
+          ix.cellSet = new Set(ix.cells);
+          return ix;
+        })
+        .catch(() => null);
+    }
+    return indexPromise;
+  }
 
-  const BERRY = /berr|fruit|kōnini|plum|apple/i;
+  /* same keying as export_static.cell_for: floor of the start point */
+  function cellIdFor(lon, lat) {
+    return `${Math.floor(lon)}_${Math.floor(lat)}`;
+  }
 
-  /* Coarse region name for the caption. Boxes, not boundaries: it only
-   * needs to read right for where people actually start from. */
+  async function loadCell(cellId) {
+    const ix = await loadIndex();
+    if (!ix || !ix.cellSet.has(cellId)) return {};
+    if (!cellPromises.has(cellId)) {
+      cellPromises.set(cellId, fetch(`${BASE}${cellId}.json`)
+        .then((r) => (r.ok ? r.json() : {})).catch(() => ({})));
+    }
+    return cellPromises.get(cellId);
+  }
+
+  /* forage record for one trail: { r: [...], m: [...] } (empty if none) */
+  async function forTrail(trailId, startLonLat) {
+    if (!startLonLat) return { r: [], m: [] };
+    const cell = await loadCell(cellIdFor(startLonLat[0], startLonLat[1]));
+    return cell[String(trailId)] || { r: [], m: [] };
+  }
+
+  /* records for many trails at once (the picker): Map id -> record */
+  async function forTrails(results) {
+    const ids = new Set(results.filter((r) => r.start)
+      .map((r) => cellIdFor(r.start[0], r.start[1])));
+    const cells = await Promise.all([...ids].map(loadCell));
+    const merged = Object.assign({}, ...cells);
+    return new Map(results.map((r) => [r.id, merged[String(r.id)] || { r: [], m: [] }]));
+  }
+
   function isNorthIsland(lat, lon) {
     return lat > -40.4 || (lon > 174.6 && lat > -41.7);
+  }
+  function zoneOf(lat, lon) {
+    return (isNorthIsland(lat, lon) || (lat > -42.0 && lon > 172.3)) ? "north" : "south";
   }
   function regionName(lat, lon) {
     if (isNorthIsland(lat, lon)) {
@@ -102,28 +86,70 @@ const Forage = (() => {
     if (lat > -46.0 && lon > 168.5) return "Otago";
     return "Southland";
   }
-  function zoneOf(lat, lon) {
-    return (isNorthIsland(lat, lon) || (lat > -42.0 && lon > 172.3)) ? "north" : "south";
-  }
 
-  /* In-season items near (lat, lon) in month (1-12). Returns
-   * { region, month, items, berryWarning } where berryWarning is true when
-   * any listed item is a berry/fruit (tutu fruits at the same time). */
-  function inSeason(lat, lon, month) {
-    const zone = zoneOf(lat, lon);
-    const items = ITEMS.filter((it) =>
-      it[zone].includes(month) && (it.southLimit == null || lat >= it.southLimit));
-    return {
-      region: regionName(lat, lon),
-      month,
-      items,
-      berryWarning: items.some((it) => BERRY.test(it.name)),
-    };
-  }
-
-  const MONTHS = ["January", "February", "March", "April", "May", "June", "July",
+  const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep",
+    "Oct", "Nov", "Dec"];
+  const MONTHS_LONG = ["January", "February", "March", "April", "May", "June", "July",
     "August", "September", "October", "November", "December"];
-  function monthName(m) { return MONTHS[m - 1]; }
+  const IN_SEASON = 0.5;   // month weight vs the peak month
+  const EDGE_SEASON = 0.2;
 
-  return { inSeason, regionName, monthName, ITEMS };
+  /* "Dec–Mar" from 12 weights (wrapping across the new year) */
+  function monthRange(weights, cut = EDGE_SEASON) {
+    const on = weights.map((w) => w >= cut);
+    if (on.every(Boolean)) return "all year";
+    if (!on.some(Boolean)) return "";
+    const runs = [];
+    let start = on.findIndex((x) => !x);          // begin just after an "off" month
+    for (let k = 1; k <= 12; k++) {
+      const m = (start + k) % 12;
+      if (on[m] && !on[(m + 11) % 12]) runs.push([m, m]);
+      if (on[m] && runs.length) runs[runs.length - 1][1] = m;
+    }
+    return runs.map(([a, b]) => (a === b ? MONTHS[a] : `${MONTHS[a]}–${MONTHS[b]}`)).join(", ");
+  }
+
+  /* season status of one plant in month (1-12) and zone:
+   * { now: "in"|"edge"|"out", parts: [{part, now, range, source}] } — "now" is
+   * the best of its harvests (leaves all year beat berries out of season). */
+  function season(taxon, month, zone) {
+    const rank = { in: 2, edge: 1, out: 0 };
+    let best = "out";
+    const parts = taxon.harvests.map((h) => {
+      const w = h[zone][month - 1];
+      const now = w >= IN_SEASON ? "in" : w >= EDGE_SEASON ? "edge" : "out";
+      if (rank[now] > rank[best]) best = now;
+      return { part: h.part, now, range: monthRange(h[zone]), source: h.source };
+    });
+    return { now: best, parts };
+  }
+
+  /* edible plants in season around (lat, lon) this month, by the data —
+   * the regional list shown when a walk has nothing reported */
+  async function regional(lat, lon, month) {
+    const ix = await loadIndex();
+    if (!ix) return null;
+    const zone = zoneOf(lat, lon);
+    const items = ix.taxa.filter((t) => t.role === "edible")
+      .map((t) => ({ t, s: season(t, month, zone) }))
+      .filter((x) => x.s.now === "in");
+    return { region: regionName(lat, lon), month, items };
+  }
+
+  function inatUrl(obsId) {
+    return `https://www.inaturalist.org/observations/${obsId}`;
+  }
+  function monthLabel(ym) {
+    if (!ym || ym.length < 7) return "";
+    return `${MONTHS[Number(ym.slice(5, 7)) - 1]} ${ym.slice(0, 4)}`;
+  }
+  function chanceWord(pct) {
+    return pct >= 40 ? "likely" : pct >= 15 ? "possible" : "outside chance";
+  }
+
+  return {
+    loadIndex, forTrail, forTrails, season, regional, zoneOf, regionName,
+    monthRange, inatUrl, monthLabel, chanceWord,
+    monthName: (m) => MONTHS_LONG[m - 1],
+  };
 })();

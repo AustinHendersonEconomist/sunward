@@ -1951,6 +1951,7 @@ function renderDetail(detail) {
   }
   renderRoutePlan(detail, detailBox);
   renderTide(detail, detailBox);
+  renderForage(detail, detailBox);
   detailBox.scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
 
@@ -2102,6 +2103,114 @@ function syncFilterCount() {
 }
 el("more-filters").addEventListener("input", syncFilterCount);
 el("more-filters").addEventListener("click", () => setTimeout(syncFilterCount, 0));
+
+/* ---- foraging (forage.js) ------------------------------------------------ */
+
+let forageSeq = 0;
+
+function forageSeasonHtml(taxon, month, zone) {
+  if (!taxon.harvests.length) return "";
+  const s = Forage.season(taxon, month, zone);
+  const order = { in: 0, edge: 1, out: 2 };
+  const p = s.parts.slice().sort((a, b) => order[a.now] - order[b.now])[0];
+  // iNat "fruits" records include unripe fruit, so data-derived windows are
+  // called "fruiting", not "ripe" — ripe fruit comes late in the window
+  const flowers = /flower/.test(p.part);
+  const label = p.source !== "inat"
+    ? (p.now === "in" ? `${p.part} in season`
+      : p.now === "edge" ? `${p.part}: edge of season (${p.range})`
+      : `${p.part}: ${p.range || "out of season"}`)
+    : (p.now === "in" ? (flowers ? `${p.part}: in flower now` : `${p.part}: fruiting now`)
+      : p.now === "edge" ? `${p.part}: ${flowers ? "flowering" : "fruiting"} ${p.range}, starting or ending`
+      : `${p.part}: ${flowers ? "flowers" : "fruits"} ${p.range}`);
+  const src = p.source === "inat"
+    ? "From iNaturalist flowering/fruiting records in your part of NZ. Fruit records include unripe fruit: ripe fruit comes late in the window."
+    : "Season from a fixed calendar";
+  return `<span class="fg-season ${p.now}" title="${escapeHtml(src)}">${escapeHtml(label)}</span>`;
+}
+
+function forageReportLine(row) {
+  const [, n, ym, nearM, obsId, user, lic] = row;
+  const when = Forage.monthLabel(ym);
+  const where = nearM <= 15 ? "on the track" : `${nearM} m from the track`;
+  return `${n} sighting${n === 1 ? "" : "s"} ${n === 1 ? where : "on or beside the track"}`
+    + `${when ? `, latest ${when}` : ""} · <a href="${Forage.inatUrl(obsId)}" target="_blank"`
+    + ` rel="noopener" title="© ${escapeHtml(user || "observer")}, ${escapeHtml((lic || "").toUpperCase())}, via iNaturalist">photo ↗</a>`;
+}
+
+async function renderForage(detail, container) {
+  const seq = ++forageSeq;
+  const r = selected || {};
+  const id = r.id != null ? r.id : detail.id;
+  const start = r.start || (detail.points && detail.points.length
+    ? [detail.points[0].lon, detail.points[0].lat] : null);
+  if (id == null || !start) return;
+  const [ix, rec] = await Promise.all([Forage.loadIndex(), Forage.forTrail(id, start)]);
+  if (seq !== forageSeq || !ix || detailBox.hidden) return;
+  const month = Number(dateInput.value.slice(5, 7));
+  const zone = Forage.zoneOf(start[1], start[0]);
+  const taxon = (k) => ix.byKey.get(k);
+
+  const toxic = rec.r.filter((row) => taxon(row[0]) && taxon(row[0]).role === "toxic");
+  const edible = rec.r.filter((row) => taxon(row[0]) && taxon(row[0]).role === "edible");
+  const rank = { in: 0, edge: 1, out: 2 };
+  const seasonOf = (k) => Forage.season(taxon(k), month, zone).now;
+  edible.sort((a, b) => (rank[seasonOf(a[0])] - rank[seasonOf(b[0])]) || (b[1] - a[1]));
+  const model = rec.m.filter((row) => taxon(row[0]) && row[1] >= 15
+    && seasonOf(row[0]) !== "out").slice(0, 4);
+  const nInSeason = edible.filter((row) => seasonOf(row[0]) === "in").length;
+
+  const sec = document.createElement("div");
+  sec.className = "detail-section forage-panel";
+  const toxicHtml = toxic.length ? `<div class="fg-toxic">⚠ <b>Poisonous plant${toxic.length > 1 ? "s" : ""} reported here:</b>
+      <ul>${toxic.map((row) => `<li><b>${escapeHtml(taxon(row[0]).name)}</b>: ${escapeHtml(taxon(row[0]).tip)}
+        <small>(${forageReportLine(row)})</small></li>`).join("")}</ul></div>` : "";
+
+  let body = "";
+  if (edible.length) {
+    body += `<div class="fg-h">Reported on this track</div><ul class="fg-list">${edible.map((row) => {
+      const t = taxon(row[0]);
+      return `<li><b>${escapeHtml(t.name)}</b> ${forageSeasonHtml(t, month, zone)}
+        <small>${forageReportLine(row)}</small><small class="fg-tip">${escapeHtml(t.tip)}</small></li>`;
+    }).join("")}</ul>`;
+  }
+  if (model.length) {
+    body += `<div class="fg-h">Worth looking for <span class="detail-dim">· model, not yet reported here</span></div>
+      <ul class="fg-list">${model.map(([k, pct, nearN]) => {
+        const t = taxon(k);
+        return `<li><b>${escapeHtml(t.name)}</b> ${forageSeasonHtml(t, month, zone)}
+          <span class="fg-chance" title="Of tracks the model scored like this one, this share later had the plant reported">${Forage.chanceWord(pct)} · ${pct}%</span>
+          <small>${nearN} sighting${nearN === 1 ? "" : "s"} within 2 km</small>
+          <small class="fg-tip">${escapeHtml(t.tip)}</small></li>`;
+      }).join("")}</ul>`;
+  }
+  if (!edible.length && !model.length) {
+    const reg = await Forage.regional(start[1], start[0], month);
+    if (seq !== forageSeq) return;
+    body += `<p class="fg-none">Nothing edible reported on this track yet, and nothing the model rates likely.`
+      + (reg && reg.items.length ? ` In season around ${escapeHtml(reg.region)} in ${Forage.monthName(month)}: `
+        + reg.items.map((x) => escapeHtml(x.t.name)).join(", ") + "." : "") + `</p>`;
+  }
+  const m = ix.model;
+  const summary = edible.length
+    ? `${edible.length} edible plant${edible.length > 1 ? "s" : ""} reported here${nInSeason ? `, ${nInSeason} in season` : ""}`
+    : model.length ? `${model.length} to look for` : "nothing reported yet";
+  sec.innerHTML = `
+    <div class="detail-sub">🌿 Foraging in ${Forage.monthName(month)}
+      <span class="detail-dim">· ${escapeHtml(summary)}</span></div>
+    ${toxicHtml}
+    <details class="fg-details"${edible.length || toxic.length || model.length ? " open" : ""}>
+      <summary>${edible.length || model.length ? "What and when" : "Details"}</summary>
+      ${body}
+      <p class="forage-fine">"Reported" means an iNaturalist sighting within about 50 m of the
+        track. Plants get cleared and seasons vary, so treat it as a strong lead, not a promise.
+        ${m ? `Model chances are the share of similar tracks where the plant was later reported
+        (checked on ${m.surveyed_trails} tracks, AUC ${m.pooled_auc.toFixed(2)}).` : ""}
+        Only eat what you can identify with certainty. Picking isn't allowed in national parks or
+        most reserves. Sightings © their observers, CC licences, via iNaturalist.</p>
+    </details>`;
+  container.appendChild(sec);
+}
 
 /* ---- wind, UV and Shade Seeker -------------------------------------------- */
 

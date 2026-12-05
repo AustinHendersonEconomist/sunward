@@ -164,6 +164,27 @@
     };
   }
 
+  /* edible plants for a result that are in season on the pick's date:
+   * reported on the track, and model suggestions >= 30% */
+  function forageFinds(r) {
+    const out = { reported: [], model: [], toxic: [] };
+    if (!ctx || !ctx.fx || !r.start) return out;
+    const { ix, recs } = ctx.fx;
+    const rec = recs.get(r.id) || { r: [], m: [] };
+    const zone = Forage.zoneOf(r.start[1], r.start[0]);
+    for (const row of rec.r) {
+      const t = ix.byKey.get(row[0]);
+      if (!t) continue;
+      if (t.role === "toxic") { out.toxic.push({ t, row }); continue; }
+      if (Forage.season(t, ctx.month, zone).now === "in") out.reported.push({ t, row });
+    }
+    for (const row of rec.m) {
+      const t = ix.byKey.get(row[0]);
+      if (t && row[1] >= 30 && Forage.season(t, ctx.month, zone).now === "in") out.model.push({ t, row });
+    }
+    return out;
+  }
+
   function pickScore(r) {
     let s = r.sun.score != null ? r.sun.score : r.sun.effective;
     const c = ctx.climb.get(r.id) || 0;
@@ -172,10 +193,9 @@
     if (answers.vibe === "bush") s += 0.1 * (r.canopy_frac || 0);
     if (answers.vibe === "views") s += Math.min(0.08, c / 2500);
     if (r.source === "doc" || r.source === "hnk") s += 0.03;   // curated, described
-    if (answers.forage === "yes" && ctx.season) {
-      const hab = ctx.habitat.get(r.id) || new Set();
-      const n = ctx.season.items.filter((it) => it.habitats.some((h) => hab.has(h))).length;
-      s += Math.min(0.06, 0.015 * n);
+    if (answers.forage === "yes" && ctx.fx) {
+      const f = forageFinds(r);
+      s += Math.min(0.16, 0.08 * f.reported.length) + Math.min(0.04, 0.02 * f.model.length);
     }
     return s - 0.0015 * (r.drive_min_est || 0);
   }
@@ -191,7 +211,6 @@
       const beachStarts = Engine.candidatesInRange({ ...base, kinds: ["beach"] })
         .map((r) => r.start);
       const month = Number(start.date.slice(5, 7));
-      const season = Forage.inSeason(origin.lat, origin.lon, month);
 
       // strict first; then let go of the answers least likely to matter
       const tries = [
@@ -210,7 +229,12 @@
           useWeather: true, rankBy: "forecast", mode: sunMode });
         if (results.length) { relaxed = t.relaxed; break; }
       }
-      ctx = { opts: { ...base }, results, start, relaxed, season, climb, habitat };
+      ctx = { opts: { ...base }, results, start, relaxed, climb, habitat, month, fx: null };
+      if (answers.forage === "yes" && results.length) {
+        const [ix, recs, reg] = await Promise.all([Forage.loadIndex(),
+          Forage.forTrails(results), Forage.regional(origin.lat, origin.lon, month)]);
+        if (ix) ctx.fx = { ix, recs, reg };
+      }
       if (!results.length) {
         body.innerHTML = `<p class="pick-q">Nothing named within a ${readDriveMin()}-minute drive.</p>
           <p class="pick-small">Try a longer drive time on the main form, then ask again.</p>
@@ -264,27 +288,56 @@
     } else if (answers.effort === "push" && c >= 150) {
       parts.push(`${Math.round(c / 10) * 10} m of up`);
     }
+    if (answers.forage === "yes") {
+      const f = forageFinds(r);
+      if (f.reported.length) {
+        const names = f.reported.slice(0, 2).map((x) => x.t.name.split(" (")[0].toLowerCase());
+        parts.push(`${names.join(" and ")} reported on the track and in season`);
+      }
+    }
     parts.push(`~${Math.max(1, Math.round(r.drive_min_est))} min drive`);
     const s = parts.join(", ");
     return s.charAt(0).toUpperCase() + s.slice(1) + ".";
   }
 
   function forageHtml(r) {
-    if (answers.forage !== "yes" || !ctx.season) return "";
-    const { region, month, items, berryWarning } = ctx.season;
-    if (!items.length) return "";
-    const hab = ctx.habitat.get(r.id) || new Set();
-    // plants whose habitat this walk has go first; no more than six
-    const sorted = items.slice().sort((a, b) =>
-      Number(b.habitats.some((h) => hab.has(h))) - Number(a.habitats.some((h) => hab.has(h))));
-    const shown = sorted.slice(0, 6);
-    return `
-      <div class="forage">
-        <div class="forage-title">🌿 Often in season around ${escapeHtml(region)} in ${Forage.monthName(month)}</div>
-        <ul>${shown.map((it) => `<li><b>${it.emoji} ${escapeHtml(it.name)}</b>: ${escapeHtml(it.tip)}</li>`).join("")}</ul>
-        ${berryWarning ? `<p class="forage-warn">⚠ Tutu fruits at the same time: drooping strings of juicy, black-purple berries on a shrub with glossy leaves in opposite pairs. It is highly poisonous. Never eat a berry you can't name for certain.</p>` : ""}
-        <p class="forage-fine">This is a seasonal guide, not a promise: none of it has been checked for this walk. Only eat what you can identify with certainty. Picking isn't allowed in national parks or most reserves, so take a little, and prefer common weeds.</p>
-      </div>`;
+    if (answers.forage !== "yes") return "";
+    if (!ctx.fx) {
+      return `<div class="forage"><p class="forage-fine">Foraging data didn't load. Try again in a moment.</p></div>`;
+    }
+    const f = forageFinds(r);
+    const li = ({ t, row }, extra) => `<li><b>${escapeHtml(t.name)}</b>${extra}: ${escapeHtml(t.tip)}</li>`;
+    let html = "";
+    if (f.toxic.length) {
+      html += `<p class="forage-warn">⚠ Poisonous plants reported on this track: ${f.toxic.map((x) =>
+        `<b>${escapeHtml(x.t.name)}</b>`).join(", ")}. ${escapeHtml(f.toxic[0].t.tip)}</p>`;
+    }
+    if (f.reported.length) {
+      html += `<div class="forage-title">🌿 Reported on this track, in season now</div>
+        <ul>${f.reported.slice(0, 5).map((x) => li(x,
+          ` <small>(${x.row[1]} sighting${x.row[1] === 1 ? "" : "s"}${x.row[2] ? `, latest ${Forage.monthLabel(x.row[2])}` : ""},
+           <a href="${Forage.inatUrl(x.row[4])}" target="_blank" rel="noopener">photo ↗</a>)</small>`)).join("")}</ul>`;
+    }
+    if (f.model.length) {
+      html += `<div class="forage-title">🔎 Worth looking for (model)</div>
+        <ul>${f.model.slice(0, 3).map((x) => li(x,
+          ` <small>(${Forage.chanceWord(x.row[1])}, ${x.row[1]}%; ${x.row[2]} sightings within 2 km)</small>`)).join("")}</ul>`;
+    }
+    const reg = ctx.fx.reg;
+    if (!f.reported.length && !f.model.length && reg && reg.items.length) {
+      html += `<div class="forage-title">🌿 Nothing reported on this track yet. In season around ${escapeHtml(reg.region)} in ${Forage.monthName(ctx.month)}:</div>
+        <p class="pick-small">${reg.items.map((x) => escapeHtml(x.t.name)).join(", ")}</p>`;
+    }
+    const berries = [...f.reported, ...f.model].some((x) => /berr|fruit/i.test(
+      x.t.harvests.map((h) => h.part).join(" ")));
+    if (berries && !f.toxic.some((x) => x.t.key === "tutu")) {
+      html += `<p class="forage-warn">⚠ Tutu fruits at the same time: drooping strings of juicy, black-purple berries on a shrub with glossy leaves in opposite pairs. It is highly poisonous. Never eat a berry you can't name for certain.</p>`;
+    }
+    const m = ctx.fx.ix.model;
+    html += `<p class="forage-fine">"Reported" means an iNaturalist sighting within about 50 m of the track: a strong lead, not a promise.
+      ${m ? `Model chances were checked against later sightings on ${m.surveyed_trails} tracks.` : ""}
+      Only eat what you can identify with certainty. Picking isn't allowed in national parks or most reserves.</p>`;
+    return `<div class="forage">${html}</div>`;
   }
 
   function renderPick() {

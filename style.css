@@ -1564,3 +1564,28 @@ body.shade-mode h1 .sun { color: #2bb3a0; }
   .w3d-side { width: 100%; border-left: none; border-top: 1px solid #e5e9ef; overflow-y: visible; }
   .w3d-hud-bl { display: none; }
 }
+
+/* ---- foraging panel (detail) -------------------------------------------- */
+
+.forage-panel .fg-toxic {
+  margin: 6px 0; padding: 8px 10px; border-radius: 8px;
+  background: #fff1f0; border: 1px solid #f5b5ae; color: #7f1d1d; font-size: 0.84rem;
+}
+.forage-panel .fg-toxic ul { margin: 4px 0 0; padding-left: 18px; }
+.fg-details summary { cursor: pointer; font-size: 0.84rem; color: #4b5563; margin: 4px 0; }
+.fg-h { font-size: 0.8rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.03em;
+  color: #2f5d27; margin: 10px 0 4px; }
+.fg-list { list-style: none; margin: 0; padding: 0; }
+.fg-list li { padding: 6px 0; border-bottom: 1px solid #eef1f5; font-size: 0.88rem; }
+.fg-list li:last-child { border-bottom: none; }
+.fg-list small { display: block; color: #4b5563; font-size: 0.78rem; line-height: 1.35; margin-top: 2px; }
+.fg-list small.fg-tip { color: #6b7280; }
+.fg-season, .fg-chance {
+  display: inline-block; font-size: 0.72rem; padding: 1px 7px; border-radius: 999px;
+  margin-left: 4px; vertical-align: 1px; white-space: nowrap;
+}
+.fg-season.in { background: #dcfce7; color: #166534; }
+.fg-season.edge { background: #fef9c3; color: #854d0e; }
+.fg-season.out { background: #f1f5f9; color: #64748b; }
+.fg-chance { background: #e0f2fe; color: #075985; }
+.fg-none { font-size: 0.85rem; color: #4b5563; margin: 6px 0; }
