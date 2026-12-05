@@ -1899,6 +1899,15 @@ function renderDetail(detail) {
         <small>of sun ${stats.from}–${stats.to}</small></div>` : ""}
     </div>
 
+    <div class="detail-actions">
+      ${detail.points && detail.points.length >= 2 && typeof Walk3D !== "undefined"
+        ? `<button type="button" class="detail-3d-btn" id="detail-3d-btn"
+             title="Open an interactive 3D terrain &amp; solar shadow overview">🏔 3D overview</button>` : ""}
+      ${detail.points && detail.points.length
+        ? `<a class="detail-dir-link" href="https://www.google.com/maps/dir/?api=1&amp;destination=${detail.points[0].lat.toFixed(5)},${detail.points[0].lon.toFixed(5)}"
+             target="_blank" rel="noopener">🧭 Directions ↗</a>` : ""}
+    </div>
+
     <div class="detail-section">
       <div class="detail-sub">☀ Sun through the day
         <span class="detail-dim">· terrain only; grey strip = cloud forecast</span>
@@ -1917,6 +1926,29 @@ function renderDetail(detail) {
   `;
   detailBox.hidden = false;
   el("detail-close").addEventListener("click", closeDetail);
+  const btn3d = el("detail-3d-btn");
+  if (btn3d && typeof Walk3D !== "undefined") {
+    btn3d.addEventListener("click", () => {
+      Walk3D.open({
+        detail,
+        title: displayName(r.displayLabel ? r : detail),
+        dateStr: dateInput.value,
+        minutes: +scrub.value,
+        shadeMode: document.body.classList.contains("shade-mode"),
+        wx: r.wx || null,
+        onTimeChange: (mins) => {
+          const snapped = Math.max(+scrub.min, Math.min(+scrub.max, Math.round(mins / 15) * 15));
+          if (+scrub.value !== snapped) {
+            scrub.value = snapped;
+            scrubLabel.textContent = minutesToHHMM(snapped);
+            clearTimeout(scrubTimer);
+            scrubTimer = setTimeout(() => loadTrailDetail(false), 120);
+            scheduleShadowUpdate();
+          }
+        },
+      });
+    });
+  }
   renderRoutePlan(detail, detailBox);
   renderTide(detail, detailBox);
   detailBox.scrollIntoView({ behavior: "smooth", block: "nearest" });
