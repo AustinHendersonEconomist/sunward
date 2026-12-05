@@ -115,10 +115,19 @@
         <button type="button" id="now-btn" class="now-btn"
                 title="Rank everything in range by whether the sun is on it this minute">☀ Sunny now</button>
       </div>
+      <button type="button" id="pick-btn" class="pick-btn">🎲 Pick a hike for me</button>
       <p id="now-note" class="now-note" hidden></p>
     </form>
 
     <div id="status" class="status" hidden></div>
+    <!-- offered only when the UV forecast reaches 8 (or Shade Seeker is on) -->
+    <div id="mode-bar" class="mode-bar" hidden>
+      <p id="uv-note" class="uv-note"></p>
+      <div class="rank-toggle" role="group" aria-label="Look for sun or shade">
+        <button type="button" id="mode-sun" class="rank-btn active" aria-pressed="true">☀ Sun Chaser</button>
+        <button type="button" id="mode-shade" class="rank-btn" aria-pressed="false">🦇 Shade Seeker</button>
+      </div>
+    </div>
     <div id="sunhours" class="detail" hidden></div>
     <div id="detail" class="detail" hidden></div>
     <div id="results" aria-live="polite"></div>
@@ -168,6 +177,13 @@
          "Set origin" off the edge on desktop and added a row on a phone -->
     <span id="shadow-busy" class="shadow-busy" hidden>computing shadows…</span>
     <div id="toast" class="toast" role="status"></div>
+    <dialog id="pick-dialog" class="pick-dialog" aria-labelledby="pick-title">
+      <div class="pick-head">
+        <h2 id="pick-title">🎲 Pick a hike for me</h2>
+        <button type="button" class="detail-close" id="pick-close" aria-label="Close">×</button>
+      </div>
+      <div id="pick-body" class="pick-body"></div>
+    </dialog>
     <!-- the long halves collapse on a phone, where this sits over a map only
          a few hundred px tall; the title keeps the full wording reachable -->
     <div class="legend">
@@ -189,6 +205,8 @@
   <script src="sunmath.js"></script>
   <script src="shadow-layer.js"></script>
   <script src="engine.js"></script>
+  <script src="forage.js"></script>
   <script src="app.js"></script>
+  <script src="pick.js"></script>
 </body>
 </html>

@@ -164,6 +164,10 @@ function loadRankMode() {
 let rankMode = loadRankMode();
 let rankLocked = false; // true when forecast is unavailable for this search
 
+/* Sun Chaser (default) or Shade Seeker. Not persisted: shade is an answer to
+ * one hot day's UV, and the next visit should start by looking for sun. */
+let sunMode = "sun";
+
 /* ---- origin state -------------------------------------------------------- */
 
 function loadStoredOrigin() {
@@ -857,6 +861,7 @@ async function runSearch({ area = false, reveal = true } = {}) {
     };
     const results = await Engine.search({
       ...lastSearchOpts, limit: 20, useWeather: true, rankBy: rankMode,
+      mode: sunMode,
     });
     if (seq !== searchSeq) return; // superseded by a newer search
     lastResults = results;
@@ -894,13 +899,29 @@ function revealResults() {
  * trail has no forecast, effective === terrain_frac already, so this never
  * needs a special case. */
 function headlineFrac(r) {
+  if (sunMode === "shade") {
+    return rankMode === "terrain"
+      ? Engine.shadeFrac(r.sun.terrain_frac, r.canopy_frac)
+      : (r.sun.shade != null ? r.sun.shade : Engine.shadeFrac(r.sun.effective, r.canopy_frac));
+  }
   return rankMode === "terrain" ? r.sun.terrain_frac : r.sun.effective;
+}
+
+/* what the list is ordered by: the headline, discounted for wind exposure
+ * when there is a forecast (engine's sun.score) */
+function rankFrac(r) {
+  if (rankMode !== "terrain" && r.sun.score != null) return r.sun.score;
+  return headlineFrac(r);
+}
+
+function orderWord() {
+  return sunMode === "shade" ? "shadiest first" : "sunniest first";
 }
 
 /* same tie-breaks as the engine's own ordering, so flipping the rank toggle
  * never shuffles equally sunny results into arrival order */
 function sortResults(results) {
-  const key = (r) => ({ frac: headlineFrac(r), source: r.source,
+  const key = (r) => ({ frac: rankFrac(r), source: r.source,
     category: r.category, distKm: r.drive_km, id: r.id });
   return results.slice().sort((a, b) => Engine.rankCompare(key(a), key(b)));
 }
@@ -966,6 +987,7 @@ function renderResults(results) {
 
   updateRankLock(results);
   syncRankToggleUI();
+  syncModeBar(results);
 
   if (!results.length) {
     markersLayer.clearLayers();
@@ -975,7 +997,7 @@ function renderResults(results) {
   }
   const sorted = sortResults(results);
   labelResults(sorted);
-  showStatus(`${sorted.length} ${listNoun(sorted)} found, sunniest first.`);
+  showStatus(`${sorted.length} ${listNoun(sorted)} found, ${orderWord()}.`);
 
   lastCardById = new Map();
   for (const r of sorted) {
@@ -1010,14 +1032,14 @@ function renderMarkers() {
     });
   }
   if (showAllOnMap && lastSearchOpts) {
-    showStatus(`${lastResults.length} sunniest listed · ${list.length}`
+    showStatus(`${lastResults.length} ${sunMode === "shade" ? "shadiest" : "sunniest"} listed · ${list.length}`
       + `${truncated ? "+" : ""} shown on the map — click any marker.`);
   } else {
     // say WHICH filter produced these, since the two answer different questions
     const where = (lastSearchOpts && lastSearchOpts.bounds)
       ? "in view" : "within your drive";
     showStatus(`${lastResults.length} ${listNoun(lastResults)}`
-      + ` ${where}, sunniest first.`);
+      + ` ${where}, ${orderWord()}.`);
   }
 }
 
@@ -1075,6 +1097,8 @@ function buildCard(r) {
   meta.push(`<span>🚗 ~${Math.round(r.drive_min_est)} min (${r.drive_km.toFixed(0)} km)</span>`);
   const canopy = canopyMeta(r);
   if (canopy) meta.push(canopy);
+  const wind = windChip(r);
+  if (wind) meta.push(wind);
 
   const slots = r.timeline.map((s) =>
     `<i style="background:${sunTint(s.frac)}" title="${s.t.slice(11, 16)} — ${Math.round(s.frac * 100)}% in sun"></i>`
@@ -1088,7 +1112,11 @@ function buildCard(r) {
     : "";
   if (photo) card.classList.add("has-photo");
 
-  const componentsLine = r.sun.no_forecast
+  const componentsLine = sunMode === "shade"
+    ? `<small title="shade = terrain and cloud shade, plus tree canopy blocking 80% of what sun is left">` +
+      `🌳 ${Math.round((r.canopy_frac || 0) * 100)}% canopy · ` +
+      `☀ ${Math.round(r.sun.effective * 100)}% sun</small>`
+    : r.sun.no_forecast
     ? `<small>sun · no forecast</small>`
     : `<small title="sun score = terrain sun × (1 − 0.75 × cloud), duration-weighted over your visit">` +
       `☀ ${Math.round(r.sun.terrain_frac * 100)}% terrain · ` +
@@ -1100,7 +1128,7 @@ function buildCard(r) {
       <div class="card-top">
         <h3>${escapeHtml(displayName(r))}</h3>
         <div class="sunpct">
-          <b>${sunPct}%</b>
+          <b>${sunPct}%</b>${sunMode === "shade" ? `<span class="shade-word">shade</span>` : ""}
           ${componentsLine}
         </div>
       </div>
@@ -1840,6 +1868,13 @@ function renderDetail(detail) {
   }
   if (detail.region) facts.push(["Region", detail.region]);
   if (detail.status) facts.push(["Status", detail.status]);
+  if (r.wx) {
+    const w = r.wx;
+    facts.push(["Wind", `${Math.round(w.wind_kmh)} km/h ${Engine.windName(w.wind_from)}`
+      + (w.gust_kmh >= 40 ? `, gusts ${Math.round(w.gust_kmh)}` : "")
+      + ` · ${shelterWord(w.exposure)}`]);
+    if (w.uv_max >= 3) facts.push(["UV peak", `${Math.round(w.uv_max)} (${uvWord(w.uv_max)})`]);
+  }
 
   const canopy = canopyMeta(detail);
   const sunNowPct = Math.round(
@@ -2035,6 +2070,71 @@ function syncFilterCount() {
 }
 el("more-filters").addEventListener("input", syncFilterCount);
 el("more-filters").addEventListener("click", () => setTimeout(syncFilterCount, 0));
+
+/* ---- wind, UV and Shade Seeker -------------------------------------------- */
+
+function shelterWord(exposure) {
+  if (exposure < 0.35) return "sheltered";
+  if (exposure > 0.65) return "exposed";
+  return "part-sheltered";
+}
+
+function uvWord(uv) {
+  if (uv >= 11) return "extreme";
+  if (uv >= 8) return "very high";
+  if (uv >= 6) return "high";
+  if (uv >= 3) return "moderate";
+  return "low";
+}
+
+/* "🌬 sheltered from the 45 km/h southerly" — only once the wind is worth
+ * mentioning. Shelter = skyline >= 8 degrees upwind, or tree cover. */
+function windChip(r) {
+  const w = r.wx;
+  if (!w || w.wind_kmh < 20) return null;
+  const kmh = Math.round(w.wind_kmh);
+  const name = Engine.windName(w.wind_from);
+  const gust = w.gust_kmh >= 60 ? `, gusts ${Math.round(w.gust_kmh)}` : "";
+  const word = shelterWord(w.exposure);
+  const txt = word === "exposed"
+    ? `exposed to the ${kmh} km/h ${name}${gust}`
+    : `${word} from the ${kmh} km/h ${name}`;
+  const cls = word === "sheltered" ? "wind ok" : word === "exposed" ? "wind bad" : "wind";
+  return `<span class="${cls}" title="Wind forecast for your visit. Sheltered means a ridge or bank at least 8° high on the upwind side, or tree cover. Exposed walks rank lower on windy days.">`
+    + `🌬 ${escapeHtml(txt)}</span>`;
+}
+
+/* Offer Shade Seeker when the UV forecast for the listed walks reaches 8. */
+function syncModeBar(results) {
+  const bar = el("mode-bar");
+  if (!bar) return;
+  const uvMax = Math.max(0, ...results.map((r) => (r.wx ? r.wx.uv_max : 0)));
+  const show = uvMax >= Engine.UV_SHADE_OFFER || sunMode === "shade";
+  bar.hidden = !show;
+  if (!show) return;
+  el("uv-note").textContent = uvMax >= Engine.UV_SHADE_OFFER
+    ? `UV reaches ${Math.round(uvMax)} (${uvWord(uvMax)}) during your visit.`
+      + (sunMode === "shade" ? " Ranking the shadiest walks, with bush canopy counting as shade."
+        : " Shade Seeker ranks shady bush walks first.")
+    : "Ranking the shadiest walks, with bush canopy counting as shade.";
+  for (const [id, m] of [["mode-sun", "sun"], ["mode-shade", "shade"]]) {
+    const b = el(id);
+    b.classList.toggle("active", sunMode === m);
+    b.setAttribute("aria-pressed", String(sunMode === m));
+  }
+}
+
+function setSunMode(mode) {
+  if (mode === sunMode) return;
+  sunMode = mode;
+  document.body.classList.toggle("shade-mode", mode === "shade");
+  if (window.goatcounter && window.goatcounter.count) {
+    window.goatcounter.count({ path: `mode-${mode}`, title: "Sun/shade mode", event: true });
+  }
+  if (lastSearchOpts) runSearch({ area: !!lastSearchOpts.bounds, reveal: false });
+}
+el("mode-sun").addEventListener("click", () => setSunMode("sun"));
+el("mode-shade").addEventListener("click", () => setSunMode("shade"));
 
 /* ---- boot ---------------------------------------------------------------- */
 

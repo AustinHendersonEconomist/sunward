@@ -29,6 +29,20 @@ const Engine = (() => {
   // config.FORECAST_POOL)
   const FORECAST_POOL = 60;
   const SAMPLE_MIN = 10;           // timeline sampling step (minutes)
+  // Wind & shade. A point is SHELTERED when the skyline in the upwind
+  // sector (wind_from +- WIND_SECTOR_DEG) rises at least WIND_SHELTER_DEG:
+  // a ridge or bank between you and the wind. Forest shelters too, so the
+  // exposed share is scaled by (1 - WIND_CANOPY_SHELTER * canopy_frac).
+  // Wind starts to cost a walk at WIND_CALM_KMH and costs the full
+  // WIND_BETA (half its score) on a fully exposed walk at WIND_GALE_KMH.
+  const WIND_SECTOR_DEG = 20;
+  const WIND_SHELTER_DEG = 8;
+  const WIND_CANOPY_SHELTER = 0.6;
+  const WIND_CALM_KMH = 15;
+  const WIND_GALE_KMH = 45;
+  const WIND_BETA = 0.5;
+  const CANOPY_SHADE = 0.8;        // share of sun a full canopy blocks
+  const UV_SHADE_OFFER = 8;        // UV index at which Shade Seeker is offered
   const DRIVE_KM_PER_MIN = 0.85;   // crow-flies km per minute of driving
   const R_EARTH_KM = 6371.0;
   const DEG = Math.PI / 180.0;
@@ -261,6 +275,88 @@ const Engine = (() => {
     return v == null ? null : v;
   }
 
+  /* Wind and UV over a walk window from a weather-extras record ({wind, dir,
+   * gust, uv}: 24 hourly values each for cloudDate). Wind direction is
+   * averaged as a vector so 350 and 10 degrees mean north, not south.
+   * Returns null when the record is missing or the window misses the date. */
+  function weatherOverWindow(extras, cloudDate, startMs, durationMin) {
+    if (!extras) return null;
+    const hours = new Set();
+    for (let m = 0; m <= durationMin; m += 30) {
+      const t = startMs + m * 60000;
+      if (nzDateStr(t) === cloudDate) hours.add(Number(isoNZ(t).slice(11, 13)));
+    }
+    let n = 0, wind = 0, gust = 0, sx = 0, sy = 0, uv = 0;
+    for (const h of hours) {
+      const w = extras.wind[h];
+      if (w == null) continue;
+      n++;
+      wind += w;
+      gust = Math.max(gust, extras.gust[h] == null ? w : extras.gust[h]);
+      const dRad = (extras.dir[h] == null ? 0 : extras.dir[h]) * DEG;
+      sx += w * Math.sin(dRad);
+      sy += w * Math.cos(dRad);
+      uv = Math.max(uv, extras.uv[h] == null ? 0 : extras.uv[h]);
+    }
+    if (!n) return null;
+    const from = (Math.atan2(sx, sy) / DEG + 360) % 360;
+    return { wind_kmh: wind / n, gust_kmh: gust, wind_from: from, uv_max: uv };
+  }
+
+  /* Share of a trail's points with a skyline at least WIND_SHELTER_DEG high
+   * somewhere in the upwind sector — the same 120-bin profiles the sun uses,
+   * read toward where the wind comes FROM instead of toward the sun. */
+  function windShelterFrac(trail, windFromDeg) {
+    const d = requireData();
+    const binDeg = 360.0 / d.azBins;
+    const lo = Math.floor((windFromDeg - WIND_SECTOR_DEG) / binDeg);
+    const hi = Math.floor((windFromDeg + WIND_SECTOR_DEG) / binDeg);
+    const minByte = (WIND_SHELTER_DEG - d.quant.offset) / d.quant.scale;
+    let sheltered = 0;
+    for (let i = 0; i < trail.points.length; i++) {
+      const base = (trail.hoff + i) * d.azBins;
+      for (let b = lo; b <= hi; b++) {
+        const bin = ((b % d.azBins) + d.azBins) % d.azBins;
+        if (d.horizons[base + bin] >= minByte) { sheltered++; break; }
+      }
+    }
+    return trail.points.length ? sheltered / trail.points.length : 0;
+  }
+
+  /* Exposure (0 sheltered .. 1 open) and the wind penalty factor for one
+   * trail under one window's weather. */
+  function windEffect(trail, wx) {
+    if (!wx) return null;
+    const shelter = windShelterFrac(trail, wx.wind_from);
+    const canopy = trail.canopy_frac || 0;
+    const exposure = (1 - shelter) * (1 - WIND_CANOPY_SHELTER * canopy);
+    const strength = Math.min(1, Math.max(0,
+      (wx.wind_kmh - WIND_CALM_KMH) / (WIND_GALE_KMH - WIND_CALM_KMH)));
+    return { shelter_frac: shelter, exposure,
+      penalty: WIND_BETA * strength * exposure };
+  }
+
+  /* Shade a walker actually gets: terrain/cloud shade plus the canopy
+   * blocking CANOPY_SHADE of whatever sun reaches the treetops. */
+  function shadeFrac(sunEffective, canopyFrac) {
+    return 1 - sunEffective * (1 - CANOPY_SHADE * (canopyFrac || 0));
+  }
+
+  /* Shade Seeker means bush walks: native or mixed canopy edges out an
+   * equally shady pine plantation (mostly forestry roads and bike trails). */
+  const NATIVE_SHADE_BONUS = 0.06;
+  function nativeBonus(trail) {
+    const t = trail.canopy_type;
+    return (t === "native" || t === "mixed") ? NATIVE_SHADE_BONUS * (trail.canopy_frac || 0) : 0;
+  }
+
+  /* 8-point name for a wind FROM direction, the Kiwi way ("nor'wester"). */
+  const WIND_NAMES = ["northerly", "nor'easterly", "easterly", "sou'easterly",
+    "southerly", "sou'westerly", "westerly", "nor'westerly"];
+  function windName(fromDeg) {
+    return WIND_NAMES[Math.round(((fromDeg % 360) + 360) % 360 / 45) % 8];
+  }
+
   /* Score how sunny a trail is over a hike starting at startMs (UTC epoch
    * ms). Same result shape as Python score_trail: {trail_id, terrain_frac,
    * timeline: [{t, frac}], timeline_cloud, effective, cloud_cover,
@@ -379,8 +475,9 @@ const Engine = (() => {
    * of the batched forecast fetch). */
   async function search({ lat, lon, driveMin = 30, startMs, minMinutes = null,
                           maxMinutes = null, difficulties = null, kinds = null,
-                          bounds = null,
-                          limit = 20, useWeather = true, rankBy = "forecast" }) {
+                          bounds = null, filter = null,
+                          limit = 20, useWeather = true, rankBy = "forecast",
+                          mode = "sun" }) {
     if (rankBy !== "forecast" && rankBy !== "terrain") {
       throw new Error(`search: rankBy must be "forecast" or "terrain", got ${rankBy}`);
     }
@@ -388,7 +485,12 @@ const Engine = (() => {
     // keep only the top `limit` so the (single) batched forecast call covers
     // exactly the trails we return.
     const candidates = gatherCandidates({ lat, lon, driveMin, startMs,
-      minMinutes, maxMinutes, difficulties, kinds, bounds });
+      minMinutes, maxMinutes, difficulties, kinds, bounds, filter });
+    if (mode === "shade") {
+      // the forecast pool must be the SHADIEST, not the sunniest, options
+      const sh = (c) => shadeFrac(c.terrainScore.terrain_frac, c.trail.canopy_frac);
+      candidates.sort((a, b) => (sh(b) - sh(a)) || (a.distKm - b.distKm) || (a.trail.id - b.trail.id));
+    }
     const kept = candidates.slice(0, useWeather ? Math.max(limit, FORECAST_POOL) : limit);
 
     const cloudDate = nzDateStr(startMs);
@@ -406,6 +508,7 @@ const Engine = (() => {
       const est = trail.est_minutes;
       let cloudSource = null;
       let finalScore = terrainScore;
+      let wx = null;
       if (useWeather) {
         let series = batchSeries != null ? batchSeries[i] : null;
         let source = "trail";
@@ -422,6 +525,14 @@ const Engine = (() => {
             { cloudSeries: series, cloudDate });
           cloudSource = source;
         }
+      }
+      if (useWeather) {
+        const startPt = trail.points[0];
+        const extras = readCache(extrasCacheKey(startPt[1], startPt[0], cloudDate))
+          || readCache(extrasCacheKey(lat, lon, cloudDate)) || null;
+        const dur = Math.min(600.0, Math.max(30.0, est != null ? est : 60.0));
+        const w = weatherOverWindow(extras, cloudDate, startMs, dur);
+        if (w) wx = { ...w, ...windEffect(trail, w) };
       }
       results.push({
         id: trail.id,
@@ -446,15 +557,25 @@ const Engine = (() => {
           effective: finalScore.effective,
           cloud_source: cloudSource,
           no_forecast: finalScore.no_forecast,
+          shade: shadeFrac(finalScore.effective, trail.canopy_frac),
+          // the ranking score: sun (or shade) discounted for wind exposure
+          score: (mode === "shade"
+            ? shadeFrac(finalScore.effective, trail.canopy_frac)
+              + nativeBonus(trail)
+            : finalScore.effective) * (1 - (wx ? wx.penalty : 0)),
         },
+        wx,
         timeline: finalScore.timeline,
         timeline_cloud: finalScore.timeline_cloud,
       });
     }
 
-    // Final ordering: ties break by rankCompare (parity with score.py).
-    const field = rankBy === "terrain" ? "terrain_frac" : "effective";
-    const key = (r) => ({ frac: r.sun[field], source: r.source,
+    // Final ordering: ties break by rankCompare (parity with score.py when
+    // there is no wind; wind and Shade Seeker are static-site only).
+    const key = (r) => ({
+      frac: rankBy !== "terrain" ? r.sun.score
+        : (mode === "shade" ? shadeFrac(r.sun.terrain_frac, r.canopy_frac) : r.sun.terrain_frac),
+      source: r.source,
       category: r.category, distKm: r.drive_km, id: r.id });
     results.sort((a, b) => rankCompare(key(a), key(b)));
     return results.slice(0, limit);
@@ -479,7 +600,7 @@ const Engine = (() => {
   function gatherCandidates({ lat, lon, driveMin = 30, startMs,
                               minMinutes = null, maxMinutes = null,
                               difficulties = null, kinds = null,
-                              bounds = null }) {
+                              bounds = null, filter = null }) {
     const d = requireData();
     const radiusKm = driveMin * DRIVE_KM_PER_MIN;
     const kindSet = kinds == null
@@ -496,6 +617,8 @@ const Engine = (() => {
       if (minMinutes != null && (est == null || est < minMinutes)) continue;
       if (maxMinutes != null && (est == null || est > maxMinutes)) continue;
       if (difficulties != null && !difficulties.includes(trail.difficulty)) continue;
+      // opts.filter(trail, distKm): any extra test (the "pick a hike" answers)
+      if (filter != null && !filter(trail, distKm)) continue;
       const terrainScore = scoreTrail(trail, startMs, null);
       candidates.push({ trail, distKm, terrainScore });
     }
@@ -810,6 +933,25 @@ const Engine = (() => {
     return `series:${round01(lat)},${round01(lon)},${dateStr}`;
   }
 
+  // wind / gust / UV ride along in the same Open-Meteo call, cached beside
+  // the cloud series under their own key so old cloud-only entries still work
+  const HOURLY_VARS = "cloud_cover,wind_speed_10m,wind_direction_10m,wind_gusts_10m,uv_index";
+  function extrasCacheKey(lat, lon, dateStr) {
+    return `wx:${round01(lat)},${round01(lon)},${dateStr}`;
+  }
+  function extrasOf(hourly) {
+    const pick = (k) => (Array.isArray(hourly[k]) ? hourly[k] : new Array(24).fill(null));
+    return { wind: pick("wind_speed_10m"), dir: pick("wind_direction_10m"),
+      gust: pick("wind_gusts_10m"), uv: pick("uv_index") };
+  }
+
+  /* Cached weather extras (wind, dir, gust, uv) for a point and date, or
+   * null — never fetches; search() and getCloudSeries* fill the cache. */
+  function getWeatherExtras(lat, lon, dateStr) {
+    const v = readCache(extrasCacheKey(lat, lon, dateStr));
+    return v === undefined ? null : v;
+  }
+
   function readCache(key) {
     const hit = forecastMemCache.get(key);
     if (hit && hit.expiresAt > Date.now()) return hit.value;
@@ -867,12 +1009,14 @@ const Engine = (() => {
   async function getCloudSeries(lat, lon, dateStr) {
     const key = seriesCacheKey(lat, lon, dateStr);
     const cached = readCache(key);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined && readCache(extrasCacheKey(lat, lon, dateStr)) !== undefined) {
+      return cached;
+    }
 
     let series;
     try {
       const url = `${OPEN_METEO_URL}?latitude=${lat.toFixed(4)}` +
-        `&longitude=${lon.toFixed(4)}&hourly=cloud_cover` +
+        `&longitude=${lon.toFixed(4)}&hourly=${HOURLY_VARS}` +
         `&timezone=Pacific%2FAuckland&start_date=${dateStr}&end_date=${dateStr}`;
       // hard 8 s cap: weather being down must never stall the UI
       const abort = new AbortController();
@@ -882,6 +1026,7 @@ const Engine = (() => {
       if (!resp.ok) return null;
       const body = await resp.json();
       series = cloudCoverFracs(body.hourly.cloud_cover);
+      writeCache(extrasCacheKey(lat, lon, dateStr), extrasOf(body.hourly));
     } catch (err) {
       return null;
     }
@@ -907,7 +1052,8 @@ const Engine = (() => {
 
     // any already-cached points can skip the network entirely if ALL are hit
     const cachedAll = coords.map(([lat, lon]) => readCache(seriesCacheKey(lat, lon, dateStr)));
-    if (cachedAll.every((v) => v !== undefined)) return cachedAll;
+    if (cachedAll.every((v) => v !== undefined) && coords.every(([lat, lon]) =>
+      readCache(extrasCacheKey(lat, lon, dateStr)) !== undefined)) return cachedAll;
 
     // trails in the same 0.1-degree cache cell share one forecast, so ask
     // Open-Meteo once per cell; a 60-trail pool is usually a dozen cells
@@ -923,7 +1069,7 @@ const Engine = (() => {
       const lats = unique.map(([lat]) => lat.toFixed(4)).join(",");
       const lons = unique.map(([, lon]) => lon.toFixed(4)).join(",");
       const url = `${OPEN_METEO_URL}?latitude=${lats}&longitude=${lons}` +
-        `&hourly=cloud_cover&timezone=Pacific%2FAuckland` +
+        `&hourly=${HOURLY_VARS}&timezone=Pacific%2FAuckland` +
         `&start_date=${dateStr}&end_date=${dateStr}`;
       const abort = new AbortController();
       const timer = setTimeout(() => abort.abort(), 8000);
@@ -936,6 +1082,8 @@ const Engine = (() => {
       if (entries.length !== unique.length) return null;
       const perCell = entries.map((entry) => cloudCoverFracs(entry.hourly.cloud_cover));
       seriesList = cellOf.map((key) => perCell[slot.get(key)]);
+      entries.forEach((entry, j) => writeCache(
+        extrasCacheKey(unique[j][0], unique[j][1], dateStr), extrasOf(entry.hourly)));
     } catch (err) {
       return null;
     }
@@ -948,6 +1096,8 @@ const Engine = (() => {
     scoreTrail, search, candidatesInRange, trailDetail, getCloudCover,
     getCloudSeries, getCloudSeriesBatch, routePlan, haversineKm,
     rankCompare, nearbyLandmark, nearestKindKm, daylightWindow, nameKey,
+    getWeatherExtras, weatherOverWindow, windShelterFrac, windEffect, windName,
+    shadeFrac, UV_SHADE_OFFER,
   };
 })();
 
