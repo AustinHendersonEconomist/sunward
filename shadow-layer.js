@@ -140,6 +140,14 @@
         worker.onmessage = (ev) => this._onWorkerMessage(ev);
         worker.onerror = (ev) => {
           console.error("Sunward: shadow worker error", ev.message || ev);
+          // a crashed worker answers nothing: release every job it held, or
+          // the busy pill waits forever
+          for (const [id, job] of this._pendingJobs) {
+            if (job.worker === worker) {
+              this._pendingJobs.delete(id);
+              this._setBusy(false);
+            }
+          }
         };
         this._workers.push(worker);
       }
@@ -258,8 +266,9 @@
       if (!worker) return;
       const id = this._nextJobId++;
       this._pendingJobs.set(id, {
+        worker,
         tileKey: `${coords.z}/${coords.x}/${coords.y}`,
-        coords, version, hillshadeKey, castKey,
+        coords, version, mode, hillshadeKey, castKey,
       });
       this._setBusy(true);
       const tileUrl = (typeof HIKESUN_TILE_URL !== "undefined")
@@ -290,8 +299,10 @@
         return;
       }
       if (!job) return; // tile scrolled away / superseded; drop the result
-      const isFinal = job.mode === "hillshade" ? msg.phase === "hillshade"
-        : msg.phase === "cast";
+      // the worker marks each job's last message; the mode-based guess is the
+      // fallback for an older cached worker
+      const isFinal = typeof msg.final === "boolean" ? msg.final
+        : (job.mode === "hillshade" ? msg.phase === "hillshade" : msg.phase === "cast");
 
       const cacheKey = msg.phase === "hillshade" ? job.hillshadeKey : job.castKey;
       const imgData = new ImageData(

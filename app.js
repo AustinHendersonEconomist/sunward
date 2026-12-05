@@ -35,11 +35,34 @@ const SOURCE_LABELS = {
  * fallback — "Unnamed track" for hikes, "Unnamed beach" etc. for places */
 const KIND_EMOJI = { beach: "🏖", garden: "🌳", park: "🌳", reserve: "🦜" };
 
+/* 1,589 names arrive in ALL CAPS from upstream ("MUKAMUKA STREAM TO SOUTH
+ * SADDLE"); show those in title case. Mixed-case names are left alone. */
+const SMALL_WORDS = new Set(["a", "an", "and", "at", "by", "for", "in", "of",
+  "on", "or", "the", "to", "via", "with"]);
+function tidyName(name) {
+  if (!name || name !== name.toUpperCase() || !/[A-Z]{3}/.test(name)) return name;
+  return name.toLowerCase().replace(/[\p{L}\d']+/gu, (w, i) =>
+    (i > 0 && SMALL_WORDS.has(w)) ? w : w.charAt(0).toUpperCase() + w.slice(1));
+}
+
 function displayName(r) {
   if (r.displayLabel) return r.displayLabel;
-  if (r.name) return r.name;
+  if (r.name) return tidyName(r.name);
   const kind = r.kind || "hike";
   return kind === "hike" ? "Unnamed track" : `Unnamed ${kind}`;
+}
+
+/* "34 km SSE of you" — distance and compass point from the origin */
+const COMPASS = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
+  "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"];
+function bearingFromOrigin(r) {
+  const km = r.drive_km != null ? r.drive_km
+    : Engine.haversineKm(origin.lon, origin.lat, r.start[0], r.start[1]);
+  const dx = (r.start[0] - origin.lon) * Math.cos(origin.lat * Math.PI / 180);
+  const dy = r.start[1] - origin.lat;
+  const deg = (Math.atan2(dx, dy) * 180 / Math.PI + 360) % 360;
+  if (km < 1) return "right by you";
+  return `${Math.round(km)} km ${COMPASS[Math.round(deg / 22.5) % 16]} of you`;
 }
 
 /* Give each result in a list a name you can tell apart: an unnamed place
@@ -57,12 +80,16 @@ function labelResults(list) {
     const key = (r.name || "").trim().toLowerCase();
     const unnamed = !key;
     if (!unnamed && seen.get(key) < 2) { r.displayLabel = null; continue; }
-    const near = Engine.nearbyLandmark(r.start[0], r.start[1],
-      { excludeId: r.id, excludeName: r.name });
-    if (!near) { r.displayLabel = null; continue; }
-    r.displayLabel = unnamed
-      ? `${capitalize(kindNoun(r))} near ${near}`
-      : `${r.name} · near ${near}`;
+    // a named place close by; failing that any named walk a little further
+    // (remote coast like Kaitorete Spit has no parks); failing that, where
+    // it is from you — "Unnamed beach" told you nothing
+    const opts = { excludeId: r.id, excludeName: r.name };
+    const near = Engine.nearbyLandmark(r.start[0], r.start[1], opts)
+      || Engine.nearbyLandmark(r.start[0], r.start[1],
+        { ...opts, maxKm: 8, placesOnly: false });
+    const noun = unnamed ? capitalize(kindNoun(r)) : r.name;
+    if (near) r.displayLabel = unnamed ? `${noun} near ${near}` : `${noun} · near ${near}`;
+    else r.displayLabel = `${noun} · ${bearingFromOrigin(r)}`;
   }
 }
 
@@ -593,6 +620,7 @@ function setOrigin(lon, lat, label, opts = {}) {
   } catch (err) { /* private mode etc. — origin just won't persist */ }
   originMarker.setLatLng([lat, lon]);
   el("origin-label").textContent = `📍 Origin: ${label}`;
+  syncScrubRange();
   if (opts.recenter) {
     suppressMove(() => map.setView([lat, lon], Math.max(map.getZoom(), 11)));
   }
@@ -764,6 +792,19 @@ function selectedKinds() {
   return checked.flatMap((b) => b.value.split(","));
 }
 
+/* Drive limit in minutes. Blank means the default 30; 0 is a real answer
+ * ("right out my door") and used to be turned into 30 by `|| 30`. Anything
+ * under DRIVE_FLOOR_MIN searches DRIVE_FLOOR_MIN (~2.5 km), since a radius
+ * of zero finds nothing. */
+const DRIVE_FLOOR_MIN = 3;
+function readDriveMin() {
+  const raw = el("drive-min").value.trim();
+  if (raw === "") return 30;
+  const v = Number(raw);
+  if (!Number.isFinite(v)) return 30;
+  return Math.min(240, Math.max(DRIVE_FLOOR_MIN, v));
+}
+
 /* `area: true` searches the map's current bounds instead of the drive radius.
  * The origin is left where it is, so drive times still read from home.
  * `reveal: false` skips scrolling the results into view (the boot search,
@@ -777,7 +818,7 @@ async function runSearch({ area = false, reveal = true } = {}) {
   try {
     const dateStr = dateInput.value;
     const timeStr = timeInput.value || "10:00";
-    const driveMin = Number(el("drive-min").value) || 30;
+    const driveMin = readDriveMin();
     const startMs = Engine.nzEpoch(dateStr, timeStr);
 
     const view = map.getBounds();
@@ -918,7 +959,8 @@ function renderResults(results) {
   // drag it freely (moving the shadows) and any trail they pick is shown at
   // whatever time the slider is on.
   const searchMin = hhmmToMinutes(timeInput.value || "10:00");
-  scrub.value = Math.max(480, Math.min(1020, Math.round(searchMin / 15) * 15));
+  syncScrubRange();
+  scrub.value = Math.max(+scrub.min, Math.min(+scrub.max, Math.round(searchMin / 15) * 15));
   scrubLabel.textContent = minutesToHHMM(+scrub.value);
   scheduleShadowUpdate();
 
@@ -1089,36 +1131,69 @@ function hidePhotoStrip() {
   el("photo-credit").hidden = true;
 }
 
-/* up to 4 CC photos geotagged within 2 km of (lat, lon); [] on ANY failure */
-async function fetchCommonsPhotos(lat, lon) {
+/* Commons geotags are dominated near any reserve by iNaturalist uploads and
+ * lab specimens — a starling on a fence, bracket fungus, measured mushrooms.
+ * Those say nothing about what the walk looks like, so they are dropped by
+ * title, category and uploader, and landscape-shaped photos are preferred. */
+const NOT_SCENERY = /inaturalist|specimen|herbarium|taxon|\b(species|fungi|fungus|mushrooms?|lichens?|mosses|insects?|beetles?|moths?|butterfl\w*|spiders?|birds?|plants?|flora|fauna|seeds?|leaf|leaves|flowers?|macro)\b/i;
+
+/* Pictures of buildings near a walk's start say even less about the walk
+ * than species shots: a 2 km geosearch from Horseshoe Lake returned a
+ * library, a chapel and a shopping mall. */
+const BUILDINGS = /\b(library|hospital|church|chapel|cathedral|school|college|universit\w*|station|mall|shop\w*|store|house|building|hotel|motel|street|road|car ?park|pandemic|covid|interior|sign|plaque|memorial)\b/i;
+
+/* Walk names too generic to search Commons by ("Farm Track"). */
+const GENERIC_NAME = /^(the )?(\w+ )?(track|walk|walkway|path|trail|loop|beach|park|reserve)$/i;
+
+/* Commons file-page ids for a full-text search, [] on failure. */
+async function commonsSearchIds(query) {
+  const resp = await fetchTimeout(`${COMMONS_API}?action=query&list=search` +
+    `&srsearch=${encodeURIComponent(query)}&srnamespace=6&srlimit=20&format=json&origin=*`);
+  if (!resp.ok) return [];
+  const body = await resp.json();
+  return ((body.query && body.query.search) || []).map((p) => p.pageid);
+}
+
+/* Up to 4 photos whose FILE NAME names the walk ("Avon River Precinct
+ * 288.jpg"), within 5 km of it; species, specimens, portraits and
+ * buildings dropped. There is deliberately no "anything geotagged nearby"
+ * fallback: it returned a library, a mall, a starling and "Iphone in the
+ * park". No photo beats a wrong one. [] on ANY failure. */
+async function fetchCommonsPhotos(r) {
   try {
-    const geoResp = await fetchTimeout(
-      `${COMMONS_API}?action=query&list=geosearch&gscoord=${lat.toFixed(5)}%7C${lon.toFixed(5)}` +
-      "&gsradius=2000&gsnamespace=6&gslimit=4&format=json&origin=*");
-    if (!geoResp.ok) return [];
-    const geoBody = await geoResp.json();
-    const found = (geoBody.query && geoBody.query.geosearch) || [];
-    if (!found.length) return [];
-    const ids = found.map((p) => p.pageid).join("|");
+    const [lon, lat] = r.start;
+    // the walk's own name minus a trailing "Walk"/"Track", so the lake,
+    // spur or beach it is named after still matches
+    const core = String(r.name || "").replace(
+      /\s+(perimeter |loop |river |coastal )?(walk|walkway|track|trail|loop|path)$/i, "").trim();
+    // pinned to 5 km, so "Horseshoe" means the lake here, not horseshoes
+    const byName = core.length > 3 && !GENERIC_NAME.test(r.name || "")
+      ? commonsSearchIds(`intitle:"${core}" nearcoord:5km,${lat.toFixed(4)},${lon.toFixed(4)}`)
+      : Promise.resolve([]);
+    const nameIds = await byName;
+    if (!nameIds.length) return [];
+    const ids = nameIds.join("|");
     const infoResp = await fetchTimeout(
-      `${COMMONS_API}?action=query&prop=imageinfo&iiprop=url&iiurlwidth=200` +
-      `&pageids=${encodeURIComponent(ids)}&format=json&origin=*`);
+      `${COMMONS_API}?action=query&prop=imageinfo|categories&iiprop=url|size|mime|user` +
+      `&iiurlwidth=240&cllimit=max&pageids=${encodeURIComponent(ids)}&format=json&origin=*`);
     if (!infoResp.ok) return [];
     const infoBody = await infoResp.json();
     const out = [];
     for (const page of Object.values((infoBody.query && infoBody.query.pages) || {})) {
       const ii = page.imageinfo && page.imageinfo[0];
-      if (ii && ii.thumburl) {
-        out.push({
-          thumb: ii.thumburl,
-          href: ii.descriptionurl || null,
-          title: String(page.title || "").replace(/^File:/, ""),
-        });
-      }
+      if (!ii || !ii.thumburl || !/^image\/(jpeg|png|webp)$/.test(ii.mime || "")) continue;
+      const title = String(page.title || "").replace(/^File:/, "");
+      const cats = (page.categories || []).map((c) => c.title).join(" ");
+      if (NOT_SCENERY.test(title) || NOT_SCENERY.test(cats) || BUILDINGS.test(title)
+          || /inaturalist/i.test(ii.user || "")) continue;
+      if (ii.width && ii.height && ii.width < ii.height) continue; // portrait = close-up
+      out.push({ thumb: ii.thumburl, href: ii.descriptionurl || null, title,
+        wide: ii.width / ii.height });
     }
+    out.sort((a, b) => b.wide - a.wide);   // a landscape shows the place
     return out.slice(0, 4);
   } catch (err) {
-    return []; // photos are decoration — never let them break the UI
+    return [];
   }
 }
 
@@ -1134,7 +1209,7 @@ async function loadPhotoStrip(r) {
   if (r.photo_url) {
     items.push({ thumb: r.photo_url, href: r.url || null, title: displayName(r) });
   }
-  const commons = await fetchCommonsPhotos(r.start[1], r.start[0]);
+  const commons = await fetchCommonsPhotos(r);
   if (seq !== photoSeq) return; // a newer selection superseded this load
   items.push(...commons);
   if (!items.length) return;
@@ -1151,16 +1226,19 @@ async function loadPhotoStrip(r) {
     }
     wrap.className = "photo";
     wrap.title = it.title || "";
-    const img = document.createElement("img");
-    img.src = it.thumb;
+    // each photo joins the strip only once it has actually loaded, and the
+    // strip appears with the first — never an empty grey placeholder box
+    const img = new Image();
     img.alt = it.title || "";
-    img.loading = "lazy";
-    img.addEventListener("error", () => wrap.remove());
-    wrap.appendChild(img);
-    box.appendChild(wrap);
+    img.addEventListener("load", () => {
+      if (seq !== photoSeq) return;          // selection changed meanwhile
+      wrap.appendChild(img);
+      box.appendChild(wrap);
+      if (it !== items[0] || !r.photo_url) el("photo-credit").hidden = false;
+      strip.hidden = false;
+    });
+    img.src = it.thumb;
   }
-  el("photo-credit").hidden = !commons.length;
-  strip.hidden = false;
 }
 
 /* ---- trail detail + scrubber -------------------------------------------- */
@@ -1544,16 +1622,21 @@ function sunArcSvg(timeline, timelineCloud, nowMin) {
 
 /* Elevation profile along the track, coloured by whether each point is in sun
  * at the scrubber time — the same sun/shade split the map line shows. */
+const ELEV_MIN_SPAN_M = 25;
 function elevProfileSvg(points) {
   const elevs = points.map((p) => p.elev_m).filter((e) => e != null);
   if (elevs.length < 2) return "";
   const lo = Math.min(...elevs);
   const hi = Math.max(...elevs);
-  if (!(hi > lo)) return "";
   const W = 320, H = 40;
   const n = points.length;
+  // never stretch less than ELEV_MIN_SPAN_M to full height: a 1 m rise
+  // auto-scaled looked like a mountain. The floor sits a little below the
+  // lowest point so a flat walk still draws as a low band, not nothing.
+  const span = Math.max(hi - lo, ELEV_MIN_SPAN_M);
+  const base = lo - 0.12 * span;
+  const y = (e) => H - ((e - base) / (1.12 * span)) * (H - 2);
   const x = (i) => (i / (n - 1)) * W;
-  const y = (e) => H - ((e - lo) / (hi - lo)) * (H - 4) - 2;
 
   let bars = "";
   for (let i = 0; i < n - 1; i++) {
@@ -1673,10 +1756,20 @@ function tideChartSvg(tide, nowMin) {
 
 /* Is this option at the coast? Explicit beaches always; otherwise anything
  * that drops to about sea level (coastal tracks, estuary walks). */
+/* A beach, or low ground with a beach within TIDE_BEACH_KM of the walk.
+ * Low ground alone put a tide chart on Horseshoe Lake, an inland oxbow:
+ * most of Christchurch is under 5 m. */
+const TIDE_BEACH_KM = 1.5;
 function looksCoastal(detail) {
   if ((detail.kind || "hike") === "beach") return true;
   const elevs = detail.points.map((p) => p.elev_m).filter((e) => e != null);
-  return elevs.length > 0 && Math.min(...elevs) <= TIDE_LOW_ELEV_M;
+  if (!elevs.length || Math.min(...elevs) > TIDE_LOW_ELEV_M) return false;
+  const step = Math.max(1, Math.floor(detail.points.length / 20));
+  for (let i = 0; i < detail.points.length; i += step) {
+    const p = detail.points[i];
+    if (Engine.nearestKindKm(p.lon, p.lat, "beach") <= TIDE_BEACH_KM) return true;
+  }
+  return false;
 }
 
 async function renderTide(detail, container) {
@@ -1815,6 +1908,7 @@ function updateDetailNow(detail) {
 }
 
 function closeDetail() {
+  hidePhotoStrip();
   detailBox.hidden = true;
   detailBox.innerHTML = "";
   selected = null;
@@ -1857,9 +1951,24 @@ scrub.addEventListener("input", () => {
   }
 });
 
+/* The slider spans this date's daylight at the origin, rounded out to its
+ * 15-min step — it used to stop at 17:00, which cut off a summer evening
+ * that runs to 9 pm. Keeps the current value when it is still in range. */
+function syncScrubRange() {
+  const w = Engine.daylightWindow(origin.lat, origin.lon, dateInput.value);
+  const toMin = (ms) => hhmmToMinutes(Engine.isoNZ(ms).slice(11, 16));
+  scrub.min = Math.floor(toMin(w.startMs) / 15) * 15;
+  scrub.max = Math.ceil(toMin(w.endMs) / 15) * 15;
+  const v = Math.max(+scrub.min, Math.min(+scrub.max, +scrub.value));
+  if (v !== +scrub.value) {
+    scrub.value = v;
+    scrubLabel.textContent = minutesToHHMM(v);
+  }
+}
+
 /* date change also drives the shadow overlay (bound to both the scrubber
  * and the date input, per the plan) */
-dateInput.addEventListener("change", () => scheduleShadowUpdate());
+dateInput.addEventListener("change", () => { syncScrubRange(); scheduleShadowUpdate(); });
 
 /* ---- address sun hours trigger ------------------------------------------- */
 
@@ -1938,6 +2047,7 @@ form.addEventListener("submit", (ev) => {
   // Default to today's date in NZ (the server resolved date=None the same
   // way), so viewers in other timezones still search the right NZ day.
   dateInput.value = Engine.nzDateStr();
+  syncScrubRange();
   el("origin-label").textContent = `📍 Origin: ${origin.label}`;
   syncRankToggleUI();
   syncFilterCount();
@@ -2034,6 +2144,7 @@ function sunnyNow() {
   }
 
   dateInput.value = useDate;
+  syncScrubRange();
   // snap BEFORE writing the note, so it quotes the time actually searched
   const snapped = Math.round(useMin / 15) * 15;
   if (note) nowNote(note(minutesToHHMM(snapped)));
@@ -2224,6 +2335,18 @@ addEventListener("load", () => {
   suppressMove(() => map.invalidateSize({ pan: false }));
   syncAreaUi();
 });
+
+// Leaflet only re-measures on a window resize; a layout change that resizes
+// the map without one (rotating a phone, a CSS breakpoint, dev tools) left
+// grey unpainted bands. Watch the element itself.
+if (typeof ResizeObserver === "function") {
+  let resizeRaf = 0;
+  new ResizeObserver(() => {
+    cancelAnimationFrame(resizeRaf);
+    resizeRaf = requestAnimationFrame(() =>
+      suppressMove(() => map.invalidateSize({ pan: false })));
+  }).observe(el("map"));
+}
 
 map.on("moveend zoomend", () => {
   if (programmaticMove > 0) return;      // the app moved the map, not the user

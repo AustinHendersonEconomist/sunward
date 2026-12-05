@@ -414,7 +414,7 @@ async function handleRender(msg) {
     // No terrain data for this tile: fully transparent (nothing to shade).
     const empty = new Uint8ClampedArray(TILE_PX * TILE_PX * 4);
     self.postMessage(
-      { id, phase: "hillshade", tile, buffer: empty.buffer },
+      { id, phase: "hillshade", tile, buffer: empty.buffer, final: true },
       [empty.buffer],
     );
     return;
@@ -426,18 +426,22 @@ async function handleRender(msg) {
   const hillshadeBuf = hillshadeAlpha
     ? hillshadeAlpha.buffer
     : duskTile();
+  // `final` marks the job's last message, so the layer never has to infer
+  // from mode which phase ends it (it got that wrong for no-terrain tiles,
+  // and the busy pill stuck on)
+  const castFollows = mode === "cast" && sunElevDeg > -1.0;
   self.postMessage(
-    { id, phase: "hillshade", tile, buffer: hillshadeBuf },
+    { id, phase: "hillshade", tile, buffer: hillshadeBuf, final: !castFollows },
     [hillshadeBuf],
   );
 
-  if (mode !== "cast" || sunElevDeg <= -1.0) return;
+  if (!castFollows) return;
 
   // Phase 2: cast-shadow refinement using the stitched neighbour ring.
   const mosaicInfo = await stitchMosaic(tileUrl, z, x, y);
   const castBuf = renderCastShadow(mosaicInfo, sunAzDeg, sunElevDeg, pxSize).buffer;
   self.postMessage(
-    { id, phase: "cast", tile, buffer: castBuf },
+    { id, phase: "cast", tile, buffer: castBuf, final: true },
     [castBuf],
   );
 }

@@ -38,7 +38,9 @@
       <a class="how-link" href="how-it-works.html" target="_blank" rel="noopener">ⓘ How Sunward works</a>
     </header>
 
-    <form id="search-form" autocomplete="off">
+    <!-- novalidate: the browser's own "value must be a multiple of 5" bubble
+         blocked searches; app.js reads and clamps the numbers itself -->
+    <form id="search-form" autocomplete="off" novalidate>
       <label class="addr-label" for="addr">Start from</label>
       <div class="addr-row">
         <input type="text" id="addr" placeholder="e.g. 12 Fake St, Wellington"
@@ -63,7 +65,7 @@
         </label>
         <label class="f-drive" title="Longest drive you would make, in minutes">Drive
           <span class="unit-wrap"><input type="number" id="drive-min" value="30"
-            min="5" max="240" step="5" aria-label="Maximum drive in minutes"><span
+            min="0" max="240" step="5" aria-label="Maximum drive in minutes"><span
             class="unit" aria-hidden="true">min</span></span>
         </label>
       </div>
@@ -133,7 +135,7 @@
     <div class="scrubber">
       <span class="scrub-title">Sun at</span>
       <output id="scrub-label">10:00</output>
-      <input type="range" id="scrub" min="480" max="1020" step="15" value="600"
+      <input type="range" id="scrub" min="300" max="1320" step="15" value="600"
              aria-label="Time of day scrubber">
       <span id="scrub-info">Drag the slider to move the sun; click anything on the map to see its sunlight</span>
       <button type="button" id="shadow-toggle" title="Toggle terrain shadow overlay" aria-pressed="false">🌗 Shadows</button>

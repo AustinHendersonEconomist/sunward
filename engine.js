@@ -189,6 +189,35 @@ const Engine = (() => {
       || (a.id - b.id);
   }
 
+  /* Same-spot duplicate folding; exact contract shared with score.py
+   * name_key / _dedupe_ranked / SAME_SPOT_KM. */
+  const SAME_SPOT_KM = 1.0;
+  function nameKey(name) {
+    let n = String(name || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase().replace(/['’`]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
+    for (;;) {
+      const m = n.replace(/^the |\s+(track|walk|walkway|loop|trail|path)$/, "");
+      if (m === n) return n;
+      n = m;
+    }
+  }
+  function dedupeRanked(items, nameOf, lonlatOf) {
+    const kept = [];
+    const seen = new Map();
+    for (const it of items) {
+      const key = nameKey(nameOf(it));
+      if (key) {
+        const [lon, lat] = lonlatOf(it);
+        const prior = seen.get(key) || [];
+        if (prior.some(([plon, plat]) => haversineKm(lon, lat, plon, plat) <= SAME_SPOT_KM)) continue;
+        prior.push([lon, lat]);
+        seen.set(key, prior);
+      }
+      kept.push(it);
+    }
+    return kept;
+  }
+
   function trailKind(trail) {
     const cat = trail.category;
     return (typeof cat === "string" && cat.startsWith("place:"))
@@ -474,7 +503,7 @@ const Engine = (() => {
       source: c.trail.source, category: c.trail.category,
       distKm: c.distKm, id: c.trail.id });
     candidates.sort((a, b) => rankCompare(key(a), key(b)));
-    return candidates;
+    return dedupeRanked(candidates, (c) => c.trail.name, (c) => c.trail.start);
   }
 
   /* Nearest NAMED place (park, reserve, beach, garden) to (lon, lat) within
@@ -484,7 +513,7 @@ const Engine = (() => {
    * name or null. `excludeName` skips a landmark that would just repeat the
    * result's own name. */
   function nearbyLandmark(lon, lat, { maxKm = 3, excludeId = null,
-                                      excludeName = null } = {}) {
+                                      excludeName = null, placesOnly = true } = {}) {
     const d = requireData();
     const kx = Math.cos(lat * DEG) * 111.32;   // km per degree, locally flat
     const skip = excludeName ? excludeName.trim().toLowerCase() : null;
@@ -492,7 +521,7 @@ const Engine = (() => {
     let bestKm2 = maxKm * maxKm;
     for (const t of d.trails) {
       if (!t.name || !t.start || t.id === excludeId) continue;
-      if (typeof t.category !== "string" || !t.category.startsWith("place:")) continue;
+      if (placesOnly && trailKind(t) === "hike") continue;
       const dx = (t.start[0] - lon) * kx;
       const dy = (t.start[1] - lat) * 110.57;
       const km2 = dx * dx + dy * dy;
@@ -502,6 +531,23 @@ const Engine = (() => {
       bestKm2 = km2;
     }
     return best;
+  }
+
+  /* Distance in km from (lon, lat) to the nearest loaded option of `kind`
+   * (e.g. "beach"), or Infinity. Beaches stand in for the coastline, which
+   * Sunward does not carry: low ground alone is not "coastal" in a city that
+   * sits 5 m above the sea. */
+  function nearestKindKm(lon, lat, kind) {
+    const d = requireData();
+    const kx = Math.cos(lat * DEG) * 111.32;
+    let best = Infinity;
+    for (const t of d.trails) {
+      if (!t.start || trailKind(t) !== kind) continue;
+      const dx = (t.start[0] - lon) * kx;
+      const dy = (t.start[1] - lat) * 110.57;
+      best = Math.min(best, dx * dx + dy * dy);
+    }
+    return Math.sqrt(best);
   }
 
   /* Every in-range option — no weather, no limit — terrain-scored, for the
@@ -680,9 +726,31 @@ const Engine = (() => {
     };
   }
 
+  /* { startMs, endMs } bracketing the day's sun at (lat, lon) on NZ date
+   * dateStr: the last SAMPLE_MIN slot before sunrise to the first after
+   * sunset. Replaces a fixed 08:00-17:00 that cut off summer evenings.
+   * Exact contract shared with score.py daylight_window. */
+  function daylightWindow(lat, lon, dateStr) {
+    const midnight = nzEpoch(dateStr, "00:00");
+    const step = SAMPLE_MIN * 60000;
+    const slots = 24 * 60 / SAMPLE_MIN;
+    let first = -1, last = -1;
+    for (let k = 0; k < slots; k++) {
+      if (sunPosition(lat, lon, midnight + k * step).elevation > 0) {
+        if (first < 0) first = k;
+        last = k;
+      }
+    }
+    if (first < 0) {
+      return { startMs: midnight + 8 * 3600e3, endMs: midnight + 17 * 3600e3 };
+    }
+    return { startMs: midnight + Math.max(first - 1, 0) * step,
+             endMs: midnight + Math.min(last + 1, slots - 1) * step };
+  }
+
   /* Full detail for one trail: metadata, geometry, per-point sun state at
-   * atMs and a 10-min sun timeline for 08:00-17:00 NZ local on atMs's date
-   * (55 entries). Same shape as Python trail_detail. */
+   * atMs and a 10-min sun timeline across daylightWindow on atMs's date.
+   * Same shape as Python trail_detail. */
   function trailDetail(id, atMs) {
     const d = requireData();
     const trail = d.byId.get(id);
@@ -694,8 +762,9 @@ const Engine = (() => {
       sun: inSun(trail.hoff + i, sunNow.elevation, sunNow.azimuth),
     }));
 
-    const dayStart = nzEpoch(nzDateStr(atMs), "08:00");
-    const n = (17 - 8) * 60 / SAMPLE_MIN + 1;
+    const win = daylightWindow(trail.points[0][1], trail.points[0][0], nzDateStr(atMs));
+    const dayStart = win.startMs;
+    const n = Math.round((win.endMs - win.startMs) / (SAMPLE_MIN * 60000)) + 1;
     const timeline = [];
     for (let k = 0; k < n; k++) {
       const t = dayStart + k * SAMPLE_MIN * 60000;
@@ -878,7 +947,7 @@ const Engine = (() => {
     sunPosition, nzEpoch, isoNZ, nzDateStr, loadIndex, ensureCells, inSun,
     scoreTrail, search, candidatesInRange, trailDetail, getCloudCover,
     getCloudSeries, getCloudSeriesBatch, routePlan, haversineKm,
-    rankCompare, nearbyLandmark,
+    rankCompare, nearbyLandmark, nearestKindKm, daylightWindow, nameKey,
   };
 })();
 
